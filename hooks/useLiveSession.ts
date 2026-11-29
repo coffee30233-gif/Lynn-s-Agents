@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { GoogleGenAI, Modality, StartSensitivity, EndSensitivity } from "@google/genai";
 import { LiveAudioPlayer } from "@/lib/audio/liveAudioPlayer";
 import { joinTranscriptText } from "@/lib/voice/transcriptJoin";
+import { InterpreterRouter } from "@/lib/voice/interpreterRouter";
 
 /**
  * Live API connection hook — mic capture, streaming playback, and the
@@ -23,6 +24,9 @@ export type LiveSessionStatus = "idle" | "connecting" | "connected" | "error" | 
 interface TranscriptEntry {
   role: "user" | "coach";
   text: string;
+  /** Which session produced it (interpreter streams); fragments only merge
+   * within the same source, so two streams never share a bubble. */
+  source?: number;
 }
 
 interface LiveServerMessage {
@@ -32,7 +36,7 @@ interface LiveServerMessage {
     };
     interrupted?: boolean;
     turnComplete?: boolean;
-    inputTranscription?: { text?: string };
+    inputTranscription?: { text?: string; languageCode?: string };
     outputTranscription?: { text?: string };
   };
 }
@@ -111,6 +115,10 @@ export function useLiveSession(
   const playerRef = useRef<LiveAudioPlayer | null>(null);
   /** performance.now() of the last AI audio chunk received (see AI_CHUNK_GAP_MS). */
   const lastAiAudioAtRef = useRef(-Infinity);
+  /** Interpreter only: which translate stream may be heard (see interpreterRouter.ts). */
+  const routerRef = useRef<InterpreterRouter | null>(null);
+  /** Output the router said to "hold", per stream, for the current utterance. */
+  const heldRef = useRef(new Map<number, { text: string[]; audio: string[] }>());
   const micMutedRef = useRef(false);
   const [micMuted, setMicMuted] = useState(false);
   /** Accumulates this session's transcript so it can be saved on disconnect. */
@@ -135,21 +143,38 @@ export function useLiveSession(
    * call at all. Audio reliability during an active call matters more than
    * the live caption's script.
    */
-  const appendTranscriptFragment = useCallback((role: "user" | "coach", text: string) => {
-    setTranscript((prev) => {
-      const last = prev[prev.length - 1];
-      if (last && last.role === role) {
-        return [...prev.slice(0, -1), { role, text: joinTranscriptText(last.text, text) }];
-      }
-      return [...prev, { role, text }];
-    });
+  const appendTranscriptFragment = useCallback(
+    (role: "user" | "coach", text: string, source?: number) => {
+      const sameBubble = (e: TranscriptEntry | undefined) =>
+        !!e && e.role === role && e.source === source;
 
-    const lastRef = transcriptRef.current[transcriptRef.current.length - 1];
-    if (lastRef && lastRef.role === role) {
-      lastRef.text = joinTranscriptText(lastRef.text, text);
-    } else {
-      transcriptRef.current.push({ role, text });
-    }
+      setTranscript((prev) => {
+        const last = prev[prev.length - 1];
+        if (sameBubble(last)) {
+          return [...prev.slice(0, -1), { ...last!, text: joinTranscriptText(last!.text, text) }];
+        }
+        return [...prev, { role, text, source }];
+      });
+
+      const lastRef = transcriptRef.current[transcriptRef.current.length - 1];
+      if (sameBubble(lastRef)) {
+        lastRef!.text = joinTranscriptText(lastRef!.text, text);
+      } else {
+        transcriptRef.current.push({ role, text, source });
+      }
+    },
+    []
+  );
+
+  /** Removes the trailing translation bubble from `source` — used when an
+   * interpreter stream turns out to have been echoing the speaker. */
+  const dropLastFromSource = useCallback((source: number) => {
+    const drop = (list: TranscriptEntry[]) => {
+      const last = list[list.length - 1];
+      return last && last.role === "coach" && last.source === source ? list.slice(0, -1) : list;
+    };
+    setTranscript((prev) => drop(prev));
+    transcriptRef.current = drop(transcriptRef.current);
   }, []);
 
   const stopMic = useCallback(() => {
@@ -198,6 +223,12 @@ export function useLiveSession(
         if (muted !== micMutedRef.current) {
           micMutedRef.current = muted;
           setMicMuted(muted);
+          // Translation finished playing: whatever's said next is a new
+          // utterance, possibly in the other language.
+          if (!muted) {
+            routerRef.current?.reset();
+            heldRef.current.clear();
+          }
         }
         // Send silence rather than nothing, so the audio stream (and
         // Gemini's voice-activity detection timing) stays continuous.
@@ -290,24 +321,61 @@ export function useLiveSession(
 
         // User interrupted the AI mid-reply — stop whatever's queued so
         // old and new replies don't overlap.
+        const router = routerRef.current;
+
         if (content?.interrupted) {
-          player.interrupt();
+          // With several streams, only the one being heard may cut playback.
+          if (!router || router.isOwner(sessionIndex)) player.interrupt();
           return;
         }
 
+        const play = (texts: string[], audio: string[], source: number | undefined) => {
+          for (const t of texts) appendTranscriptFragment("coach", t, source);
+          for (const a of audio) {
+            lastAiAudioAtRef.current = performance.now();
+            void player.enqueueChunk(a);
+          }
+        };
+
         if (sessionIndex === 0 && content?.inputTranscription?.text) {
-          appendTranscriptFragment("user", content.inputTranscription.text);
-        }
-        if (content?.outputTranscription?.text) {
-          appendTranscriptFragment("coach", content.outputTranscription.text);
+          const { text, languageCode } = content.inputTranscription;
+          appendTranscriptFragment("user", text);
+          const evicted = router?.onInput(text, languageCode, performance.now()) ?? null;
+          if (router && evicted !== null) {
+            // That stream was repeating the speaker's own language — stop
+            // what it queued and remove its text, then play what the right
+            // stream produced meanwhile, so its translation isn't cut short.
+            player.interrupt();
+            dropLastFromSource(evicted);
+            heldRef.current.delete(evicted);
+            for (const [i, held] of heldRef.current) {
+              if (router.route(i) === "play") play(held.text, held.audio, i);
+            }
+            heldRef.current.clear();
+          }
         }
 
-        const parts = content?.modelTurn?.parts ?? [];
-        for (const part of parts) {
-          if (part.inlineData?.data) {
-            lastAiAudioAtRef.current = performance.now();
-            void player.enqueueChunk(part.inlineData.data);
-          }
+        const texts = content?.outputTranscription?.text ? [content.outputTranscription.text] : [];
+        const audio = (content?.modelTurn?.parts ?? []).flatMap((p) =>
+          p.inlineData?.data ? [p.inlineData.data] : []
+        );
+        if (texts.length === 0 && audio.length === 0) return;
+
+        if (!router) {
+          play(texts, audio, undefined);
+          return;
+        }
+
+        // Interpreter: only the stream translating this utterance is heard
+        // (see lib/voice/interpreterRouter.ts).
+        const decision = router.route(sessionIndex);
+        if (decision === "play") {
+          play(texts, audio, sessionIndex);
+        } else if (decision === "hold") {
+          const held = heldRef.current.get(sessionIndex) ?? { text: [], audio: [] };
+          held.text.push(...texts);
+          held.audio.push(...audio);
+          heldRef.current.set(sessionIndex, held);
         }
       };
 
@@ -334,6 +402,8 @@ export function useLiveSession(
       });
 
       const translators: TranslatorToken[] | undefined = tokenJson.translators;
+      routerRef.current = translators ? new InterpreterRouter(translators.map((t) => t.target)) : null;
+      heldRef.current.clear();
       if (translators) {
         // Interpreter on the dedicated translate model. Target language,
         // instruction and transcription are locked into each token server-
@@ -400,7 +470,7 @@ export function useLiveSession(
       setErrorMessage(err instanceof Error ? err.message : "連線失敗");
       setStatus("error");
     }
-  }, [characterId, appendTranscriptFragment, startMic, closeConnection, saveTranscript]);
+  }, [characterId, appendTranscriptFragment, dropLastFromSource, startMic, closeConnection, saveTranscript]);
 
   const disconnect = useCallback(async () => {
     closeConnection();
