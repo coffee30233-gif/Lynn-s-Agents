@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useDeferredValue, useEffect, useRef, useState } from "react";
 import type { CharacterProfile } from "@/types";
 import { ChatHeader } from "./ChatHeader";
 import { useLiveSession } from "@/hooks/useLiveSession";
@@ -25,6 +25,27 @@ export function VoiceCoachView({ character }: { character: CharacterProfile }) {
     { muteMicWhileAiSpeaks: interpreter }
   );
   const transcriptEndRef = useRef<HTMLDivElement>(null);
+
+  // Live captions come back in Simplified Chinese (the model's own
+  // transcription). Converted here at render time, deliberately not in the
+  // hook's onmessage, where an OpenCC call once caused audio stutter (see
+  // appendTranscriptFragment). The converter (~1 MB of dictionaries) loads
+  // lazily, and the deferred value lets React run conversion after more
+  // urgent work. Text with kana is Japanese and left alone, since
+  // Simplified->Traditional would rewrite some Japanese kanji.
+  const [toTraditional, setToTraditional] = useState<((s: string) => string) | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    void import("@/lib/text/toTraditional").then((m) => {
+      if (!cancelled) setToTraditional(() => m.toTraditionalChinese);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  const shownTranscript = useDeferredValue(transcript);
+  const displayText = (text: string) =>
+    toTraditional && !/[぀-ヿ]/.test(text) ? toTraditional(text) : text;
 
   useEffect(() => {
     transcriptEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -54,8 +75,8 @@ export function VoiceCoachView({ character }: { character: CharacterProfile }) {
   const copy = interpreter
     ? {
         live: `● 翻譯中，說${langA}會唸出${langB}，說${langB}會唸出${langA}`,
-        echo: "🔊 可以開擴音給對方聽。翻譯播放時會暫停收音，等播完再說下一句。",
-        empty: "按下方按鈕開始，接著直接開口說。每說完一句，就會聽到並看到翻譯。",
+        echo: "🔊 可以開擴音給對方聽。說完一句停一下，就會播出翻譯；播放時暫停收音，播完再說下一句。",
+        empty: "按下方按鈕開始，接著直接開口說。邊說邊顯示字幕，說完停一下就會唸出翻譯。",
         start: "開始翻譯",
         stop: "結束翻譯",
       }
@@ -114,7 +135,7 @@ export function VoiceCoachView({ character }: { character: CharacterProfile }) {
 
         {transcript.length > 0 && (
           <div className="flex flex-col gap-2">
-            {transcript.map((entry, i) => (
+            {shownTranscript.map((entry, i) => (
               <div
                 key={i}
                 className={`max-w-[85%] whitespace-pre-wrap rounded-2xl px-4 py-2.5 text-[15px] leading-relaxed ${
@@ -132,7 +153,7 @@ export function VoiceCoachView({ character }: { character: CharacterProfile }) {
                     {entry.role === "user" ? "原文" : "翻譯"}
                   </span>
                 )}
-                {entry.text}
+                {displayText(entry.text)}
               </div>
             ))}
             <div ref={transcriptEndRef} />

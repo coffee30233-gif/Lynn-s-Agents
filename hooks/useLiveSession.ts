@@ -5,6 +5,7 @@ import { GoogleGenAI, Modality, StartSensitivity, EndSensitivity } from "@google
 import { LiveAudioPlayer } from "@/lib/audio/liveAudioPlayer";
 import { joinTranscriptText } from "@/lib/voice/transcriptJoin";
 import { InterpreterRouter } from "@/lib/voice/interpreterRouter";
+import { HalfDuplexGate, isAudible, rms } from "@/lib/voice/halfDuplexGate";
 
 /**
  * Live API connection hook — mic capture, streaming playback, and the
@@ -68,14 +69,12 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
  */
 const ECHO_TAIL_SECONDS = 0.6;
 
-/**
- * Mic also stays muted this long after the last AI audio chunk ARRIVED —
- * covers network gaps mid-reply, when the player's queue briefly runs dry
- * though more of the same reply is still coming. Time-based on purpose:
- * keying it off turnComplete would leave the mic muted forever if a model
- * (e.g. the translate model's streaming pipeline) never sends one.
- */
-const AI_CHUNK_GAP_MS = 1000;
+function base64ToInt16(base64: string): Int16Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return new Int16Array(bytes.buffer, 0, bytes.length >> 1);
+}
 
 /** One translate-model stream, as returned by /api/live/token for interpreters. */
 interface TranslatorToken {
@@ -87,12 +86,13 @@ interface TranslatorToken {
 
 interface UseLiveSessionOptions {
   /**
-   * Half-duplex mode for speakerphone use: while the AI is speaking (and for
-   * ECHO_TAIL_SECONDS after), the mic sends silence instead of what it hears,
-   * so the AI's own voice from the speaker is never sent back to Gemini.
-   * Trade-off: the user can't talk over the AI — anything said during
-   * playback is dropped. Right for an interpreter (one line at a time),
-   * wrong for a conversation partner you want to be able to interrupt.
+   * Turn-taking for speakerphone use (see lib/voice/halfDuplexGate.ts):
+   * the AI's audio is held until the user pauses, then played while the mic
+   * sends silence (plus ECHO_TAIL_SECONDS after), so the AI's own voice from
+   * the speaker is never sent back to Gemini. Trade-off: the user can't
+   * talk over the AI — anything said during playback is dropped. Right for
+   * an interpreter (one line at a time), wrong for a conversation partner
+   * you want to be able to interrupt.
    */
   muteMicWhileAiSpeaks?: boolean;
 }
@@ -113,8 +113,10 @@ export function useLiveSession(
   const workletNodeRef = useRef<AudioWorkletNode | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
   const playerRef = useRef<LiveAudioPlayer | null>(null);
-  /** performance.now() of the last AI audio chunk received (see AI_CHUNK_GAP_MS). */
-  const lastAiAudioAtRef = useRef(-Infinity);
+  /** Speakerphone turn-taking (only with muteMicWhileAiSpeaks). */
+  const gateRef = useRef<HalfDuplexGate | null>(null);
+  /** AI audio the gate is holding until the user pauses. */
+  const pendingAudioRef = useRef<string[]>([]);
   /** Interpreter only: which translate stream may be heard (see interpreterRouter.ts). */
   const routerRef = useRef<InterpreterRouter | null>(null);
   /** Output the router said to "hold", per stream, for the current utterance. */
@@ -216,19 +218,27 @@ export function useLiveSession(
       const sessions = sessionsRef.current;
       if (sessions.length === 0) return;
       let chunk = event.data;
-      if (muteMicWhileAiSpeaks) {
-        const muted =
-          performance.now() - lastAiAudioAtRef.current < AI_CHUNK_GAP_MS ||
-          (playerRef.current?.isPlaying(ECHO_TAIL_SECONDS) ?? false);
+      const gate = gateRef.current;
+      if (gate) {
+        const { muted, flush, utteranceEnded } = gate.micFrame(
+          rms(new Int16Array(event.data)),
+          performance.now(),
+          playerRef.current?.isPlaying(ECHO_TAIL_SECONDS) ?? false
+        );
+        if (flush) {
+          // The user paused: play the translation held so far.
+          for (const a of pendingAudioRef.current) void playerRef.current?.enqueueChunk(a);
+          pendingAudioRef.current = [];
+        }
+        if (utteranceEnded) {
+          // Translation finished playing: whatever's said next is a new
+          // utterance, possibly in the other language.
+          routerRef.current?.reset();
+          heldRef.current.clear();
+        }
         if (muted !== micMutedRef.current) {
           micMutedRef.current = muted;
           setMicMuted(muted);
-          // Translation finished playing: whatever's said next is a new
-          // utterance, possibly in the other language.
-          if (!muted) {
-            routerRef.current?.reset();
-            heldRef.current.clear();
-          }
         }
         // Send silence rather than nothing, so the audio stream (and
         // Gemini's voice-activity detection timing) stays continuous.
@@ -295,7 +305,8 @@ export function useLiveSession(
     setTranscript([]);
     transcriptRef.current = [];
     saveTriggeredRef.current = false;
-    lastAiAudioAtRef.current = -Infinity;
+    gateRef.current = muteMicWhileAiSpeaks ? new HalfDuplexGate() : null;
+    pendingAudioRef.current = [];
     micMutedRef.current = false;
     setMicMuted(false);
 
@@ -329,23 +340,29 @@ export function useLiveSession(
           return;
         }
 
+        const gate = gateRef.current;
         const play = (texts: string[], audio: string[], source: number | undefined) => {
           for (const t of texts) appendTranscriptFragment("coach", t, source);
           for (const a of audio) {
-            lastAiAudioAtRef.current = performance.now();
-            void player.enqueueChunk(a);
+            if (!gate || gate.aiAudio(performance.now())) void player.enqueueChunk(a);
+            else pendingAudioRef.current.push(a);
           }
         };
 
-        if (sessionIndex === 0 && content?.inputTranscription?.text) {
+        if (content?.inputTranscription?.text) {
           const { text, languageCode } = content.inputTranscription;
-          appendTranscriptFragment("user", text);
-          const evicted = router?.onInput(text, languageCode, performance.now()) ?? null;
+          // Every session transcribes the same mic: show only the first
+          // one's, but let the router weigh them all for the language.
+          if (sessionIndex === 0) appendTranscriptFragment("user", text);
+          gate?.noteInputText(performance.now());
+          const evicted = router?.onInput(text, languageCode, performance.now(), sessionIndex) ?? null;
           if (router && evicted !== null) {
             // That stream was repeating the speaker's own language — stop
             // what it queued and remove its text, then play what the right
             // stream produced meanwhile, so its translation isn't cut short.
             player.interrupt();
+            pendingAudioRef.current = [];
+            gate?.clearPending();
             dropLastFromSource(evicted);
             heldRef.current.delete(evicted);
             for (const [i, held] of heldRef.current) {
@@ -356,8 +373,11 @@ export function useLiveSession(
         }
 
         const texts = content?.outputTranscription?.text ? [content.outputTranscription.text] : [];
+        // The translate model streams audio nonstop, all-zero chunks when it
+        // has nothing to say. Those are skipped: they'd keep the player
+        // "busy" forever and claim the router's ownership with silence.
         const audio = (content?.modelTurn?.parts ?? []).flatMap((p) =>
-          p.inlineData?.data ? [p.inlineData.data] : []
+          p.inlineData?.data && isAudible(base64ToInt16(p.inlineData.data)) ? [p.inlineData.data] : []
         );
         if (texts.length === 0 && audio.length === 0) return;
 
@@ -390,8 +410,16 @@ export function useLiveSession(
           setErrorMessage(e?.message ?? "連線發生錯誤");
           setStatus("error");
         },
-        onclose: () => {
-          setStatus("closed");
+        onclose: (e?: { code?: number; reason?: string }) => {
+          // Empty list = we closed it ourselves (disconnect, or teardown
+          // after another session dropped); nothing more to report.
+          if (sessionsRef.current.length === 0) return;
+          if (e?.code !== undefined && e.code !== 1000) {
+            setErrorMessage(`連線中斷（${e.code}${e.reason ? `：${e.reason}` : ""}）`);
+            setStatus("error");
+          } else {
+            setStatus("closed");
+          }
           // Close might be Gemini hanging up rather than the user pressing
           // "end call" — clean up the mic/player and save regardless. With
           // several sessions, one dropping ends them all: an interpreter
@@ -470,7 +498,15 @@ export function useLiveSession(
       setErrorMessage(err instanceof Error ? err.message : "連線失敗");
       setStatus("error");
     }
-  }, [characterId, appendTranscriptFragment, dropLastFromSource, startMic, closeConnection, saveTranscript]);
+  }, [
+    characterId,
+    muteMicWhileAiSpeaks,
+    appendTranscriptFragment,
+    dropLastFromSource,
+    startMic,
+    closeConnection,
+    saveTranscript,
+  ]);
 
   const disconnect = useCallback(async () => {
     closeConnection();

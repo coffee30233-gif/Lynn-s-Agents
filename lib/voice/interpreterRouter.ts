@@ -46,7 +46,10 @@ const UTTERANCE_GAP_MS = 1500;
 export class InterpreterRouter {
   private lang: InterpreterLanguage | null = null;
   private owner: number | null = null;
-  private text = "";
+  /** Input transcript so far, per stream: every stream transcribes the
+   * same mic, and in real use one of them occasionally gets the language
+   * wrong (Japanese speech transcribed as Chinese), so all are consulted. */
+  private texts = new Map<number, { text: string; code?: string }>();
   private lastInputAt = -Infinity;
 
   constructor(private readonly targets: readonly string[]) {}
@@ -55,8 +58,16 @@ export class InterpreterRouter {
   reset(): void {
     this.lang = null;
     this.owner = null;
-    this.text = "";
+    this.texts.clear();
     this.lastInputAt = -Infinity;
+  }
+
+  /** Kana in any stream's transcript means Japanese (Chinese transcripts
+   * never contain kana); otherwise the first stream with a clear answer. */
+  private detect(): InterpreterLanguage | null {
+    const votes = [...this.texts.values()].map((t) => detectLanguage(t.text, t.code));
+    if (votes.includes("ja")) return "ja";
+    return votes.find((v) => v !== null) ?? null;
   }
 
   /**
@@ -64,16 +75,22 @@ export class InterpreterRouter {
    * had been speaking but turns out to be echoing the speaker's own
    * language: the caller should stop its audio and remove its text.
    */
-  onInput(fragment: string, languageCode: string | undefined, now: number): number | null {
+  onInput(
+    fragment: string,
+    languageCode: string | undefined,
+    now: number,
+    stream = 0
+  ): number | null {
     // A long gap since the previous fragment means a new utterance. Not
     // applied to the first fragment after a reset: output for THIS utterance
     // may already have claimed an owner, which must survive so it can be
     // evicted if it's the echo.
     if (this.lastInputAt !== -Infinity && now - this.lastInputAt > UTTERANCE_GAP_MS) this.reset();
     this.lastInputAt = now;
-    this.text += fragment;
+    const prev = this.texts.get(stream);
+    this.texts.set(stream, { text: (prev?.text ?? "") + fragment, code: languageCode ?? prev?.code });
 
-    const lang = detectLanguage(this.text, languageCode);
+    const lang = this.detect();
     if (!lang) return null;
     this.lang = lang;
 
