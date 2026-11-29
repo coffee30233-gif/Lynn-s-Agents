@@ -43,6 +43,8 @@ interface UseLiveSessionResult {
   transcript: TranscriptEntry[];
   /** languagePair is only used by interpreter characters (e.g. "zh-TW:ja"). */
   connect: (options?: { languagePair?: string }) => Promise<void>;
+  /** True while the mic is muted because the AI's audio is playing (only with muteMicWhileAiSpeaks). */
+  micMuted: boolean;
   disconnect: () => Promise<void>;
 }
 
@@ -55,7 +57,29 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
   return btoa(binary);
 }
 
-export function useLiveSession(characterId: string): UseLiveSessionResult {
+/**
+ * How long after the AI's last audio sample the mic stays muted — covers the
+ * speaker's ring-out and room echo, which otherwise arrive just after
+ * playback "ends" and get picked up as a new utterance.
+ */
+const ECHO_TAIL_SECONDS = 0.6;
+
+interface UseLiveSessionOptions {
+  /**
+   * Half-duplex mode for speakerphone use: while the AI is speaking (and for
+   * ECHO_TAIL_SECONDS after), the mic sends silence instead of what it hears,
+   * so the AI's own voice from the speaker is never sent back to Gemini.
+   * Trade-off: the user can't talk over the AI — anything said during
+   * playback is dropped. Right for an interpreter (one line at a time),
+   * wrong for a conversation partner you want to be able to interrupt.
+   */
+  muteMicWhileAiSpeaks?: boolean;
+}
+
+export function useLiveSession(
+  characterId: string,
+  { muteMicWhileAiSpeaks = false }: UseLiveSessionOptions = {}
+): UseLiveSessionResult {
   const [status, setStatus] = useState<LiveSessionStatus>("idle");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
@@ -66,6 +90,12 @@ export function useLiveSession(characterId: string): UseLiveSessionResult {
   const workletNodeRef = useRef<AudioWorkletNode | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
   const playerRef = useRef<LiveAudioPlayer | null>(null);
+  /** Set on the AI's first audio chunk of a turn, cleared on turnComplete /
+   * interrupted — covers network gaps between chunks, when the player's
+   * queue can briefly run dry mid-reply. */
+  const aiTurnActiveRef = useRef(false);
+  const micMutedRef = useRef(false);
+  const [micMuted, setMicMuted] = useState(false);
   /** Accumulates this session's transcript so it can be saved on disconnect. */
   const transcriptRef = useRef<TranscriptEntry[]>([]);
   const saveTriggeredRef = useRef(false);
@@ -143,7 +173,19 @@ export function useLiveSession(characterId: string): UseLiveSessionResult {
     workletNode.port.onmessage = (event: MessageEvent<ArrayBuffer>) => {
       const session = sessionRef.current;
       if (!session) return;
-      const base64Audio = arrayBufferToBase64(event.data);
+      let chunk = event.data;
+      if (muteMicWhileAiSpeaks) {
+        const muted =
+          aiTurnActiveRef.current || (playerRef.current?.isPlaying(ECHO_TAIL_SECONDS) ?? false);
+        if (muted !== micMutedRef.current) {
+          micMutedRef.current = muted;
+          setMicMuted(muted);
+        }
+        // Send silence rather than nothing, so the audio stream (and
+        // Gemini's voice-activity detection timing) stays continuous.
+        if (muted) chunk = new ArrayBuffer(chunk.byteLength);
+      }
+      const base64Audio = arrayBufferToBase64(chunk);
       try {
         session.sendRealtimeInput({
           audio: { data: base64Audio, mimeType: `audio/pcm;rate=${INPUT_SAMPLE_RATE}` },
@@ -156,7 +198,7 @@ export function useLiveSession(characterId: string): UseLiveSessionResult {
     source.connect(workletNode);
     // Deliberately not connected to audioContext.destination — we're only
     // capturing to send, not playing the user's own mic back to them.
-  }, []);
+  }, [muteMicWhileAiSpeaks]);
 
   /** Non-React-state teardown, shared by disconnect(), onclose, and the
    * unmount cleanup below — the unmount case specifically must not call
@@ -197,6 +239,9 @@ export function useLiveSession(characterId: string): UseLiveSessionResult {
     setTranscript([]);
     transcriptRef.current = [];
     saveTriggeredRef.current = false;
+    aiTurnActiveRef.current = false;
+    micMutedRef.current = false;
+    setMicMuted(false);
 
     try {
       const tokenRes = await fetch("/api/live/token", {
@@ -251,6 +296,7 @@ export function useLiveSession(characterId: string): UseLiveSessionResult {
             // old and new replies don't overlap.
             if (content?.interrupted) {
               player.interrupt();
+              aiTurnActiveRef.current = false;
               return;
             }
 
@@ -264,8 +310,15 @@ export function useLiveSession(characterId: string): UseLiveSessionResult {
             const parts = content?.modelTurn?.parts ?? [];
             for (const part of parts) {
               if (part.inlineData?.data) {
+                aiTurnActiveRef.current = true;
                 void player.enqueueChunk(part.inlineData.data);
               }
+            }
+
+            // Generation finished; whatever's still queued is covered by
+            // player.isPlaying() in the mic gate.
+            if (content?.turnComplete) {
+              aiTurnActiveRef.current = false;
             }
           },
           onerror: (e: { message?: string }) => {
@@ -336,5 +389,5 @@ export function useLiveSession(characterId: string): UseLiveSessionResult {
     return () => window.removeEventListener("pagehide", handlePageHide);
   }, [characterId]);
 
-  return { status, errorMessage, transcript, connect, disconnect };
+  return { status, errorMessage, transcript, connect, disconnect, micMuted };
 }

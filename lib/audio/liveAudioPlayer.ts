@@ -64,6 +64,16 @@ export class LiveAudioPlayer {
   }
 
   /**
+   * True while queued audio is still coming out of the speaker, or ended
+   * less than `tailSeconds` ago (room echo / speaker ring-out). Used to
+   * keep the mic from picking the AI's own voice back up on speakerphone.
+   */
+  isPlaying(tailSeconds = 0): boolean {
+    if (this.nextStartTime === 0) return false; // nothing has been played yet
+    return this.audioContext.currentTime < this.nextStartTime + tailSeconds;
+  }
+
+  /**
    * Called when the user interrupts the AI mid-reply (Live API's
    * `interrupted: true`) — stops whatever's still queued so the old reply
    * doesn't keep playing under the new one.

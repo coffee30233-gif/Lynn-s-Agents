@@ -16,7 +16,14 @@ import {
 const PAIR_STORAGE_KEY = "interpreter-language-pair";
 
 export function VoiceCoachView({ character }: { character: CharacterProfile }) {
-  const { status, errorMessage, transcript, connect, disconnect } = useLiveSession(character.id);
+  const interpreter = character.voice.mode === "interpreter";
+  // The interpreter is meant for speakerphone, face to face: mute the mic
+  // while the translation plays so the speaker's own output isn't sent back
+  // and translated again.
+  const { status, errorMessage, transcript, connect, disconnect, micMuted } = useLiveSession(
+    character.id,
+    { muteMicWhileAiSpeaks: interpreter }
+  );
   const transcriptEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -24,7 +31,6 @@ export function VoiceCoachView({ character }: { character: CharacterProfile }) {
   }, [transcript]);
 
   const isActive = status === "connecting" || status === "connected";
-  const interpreter = character.voice.mode === "interpreter";
 
   const [languagePair, setLanguagePair] = useState<InterpreterPairId>(DEFAULT_INTERPRETER_PAIR);
   useEffect(() => {
@@ -48,7 +54,7 @@ export function VoiceCoachView({ character }: { character: CharacterProfile }) {
   const copy = interpreter
     ? {
         live: `● 翻譯中，說${langA}會唸出${langB}，說${langB}會唸出${langA}`,
-        echo: "🎧 請戴耳機使用——用喇叭的話，翻譯的聲音會被麥克風收回去，被當成新的一句話再翻一次。",
+        echo: "🔊 可以開擴音給對方聽。翻譯播放時會暫停收音，等播完再說下一句。",
         empty: "按下方按鈕開始，接著直接開口說。每說完一句，就會聽到並看到翻譯。",
         start: "開始翻譯",
         stop: "結束翻譯",
@@ -94,13 +100,15 @@ export function VoiceCoachView({ character }: { character: CharacterProfile }) {
           {status === "idle" && <span className="text-white/40">準備好後點下方按鈕開始</span>}
           {status === "connecting" && <span className="text-white/40">連線中…</span>}
           {status === "connected" && (
-            <span className="font-medium text-emerald-300">{copy.live}</span>
+            <span className={`font-medium ${micMuted ? "text-sky-300" : "text-emerald-300"}`}>
+              {micMuted ? "🔊 播放翻譯中，暫停收音…" : copy.live}
+            </span>
           )}
           {status === "closed" && <span className="text-white/40">對話已結束</span>}
           {status === "error" && errorMessage && <span className="text-red-300">{errorMessage}</span>}
         </div>
 
-        <p className="text-center text-xs text-amber-300/80">
+        <p className={`text-center text-xs ${interpreter ? "text-white/50" : "text-amber-300/80"}`}>
           {copy.echo}
         </p>
 
