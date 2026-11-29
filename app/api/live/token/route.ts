@@ -5,7 +5,8 @@ import { getCharacterById } from "@/lib/characters/registry";
 import { loadSkill } from "@/lib/characters/loader";
 import { buildSystemPrompt } from "@/lib/agent/promptBuilder";
 import { getUserMemories } from "@/lib/memory/queries";
-import { fillInterpreterSkill } from "@/lib/voice/interpreterLanguages";
+import { interpreterTargets } from "@/lib/voice/interpreterLanguages";
+import { createTranslateSessionToken } from "@/lib/voice/translateToken";
 
 /**
  * POST /api/live/token
@@ -42,6 +43,21 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: `Unknown character "${body.characterId}"` }, { status: 404 });
   }
 
+  // Interpreter: one translate-model stream per direction, setup locked into
+  // each token (see lib/voice/translateToken.ts). No SKILL.md / persona
+  // prompt — that model only translates.
+  if (character.voice.mode === "interpreter") {
+    try {
+      const translators = await Promise.all(
+        interpreterTargets(body.languagePair).map((target) => createTranslateSessionToken(target))
+      );
+      return NextResponse.json({ translators });
+    } catch (err) {
+      console.error("[live/token] translate tokens failed:", err);
+      return NextResponse.json({ error: "無法建立即時翻譯連線憑證" }, { status: 502 });
+    }
+  }
+
   try {
     const [session, memories] = await Promise.all([
       createLiveSessionToken(),
@@ -49,13 +65,7 @@ export async function POST(req: NextRequest) {
     ]);
 
     const skill = loadSkill(character);
-    // An interpreter must not inherit the chat persona rules (it would start
-    // "replying in the user's language" instead of translating), so it gets
-    // its SKILL.md, with the picked language pair filled in.
-    const systemInstruction =
-      character.voice.mode === "interpreter"
-        ? fillInterpreterSkill(skill, body.languagePair)
-        : buildSystemPrompt(character, skill, "chat", memories);
+    const systemInstruction = buildSystemPrompt(character, skill, "chat", memories);
 
     return NextResponse.json({ ...session, systemInstruction });
   } catch (err) {

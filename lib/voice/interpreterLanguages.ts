@@ -1,29 +1,37 @@
 /**
  * Language pairs the live interpreter can work between. Shared by the voice
- * page (picker) and /api/live/token (fills the SKILL.md placeholders), so
- * this file must stay free of server-only imports.
+ * page (picker) and /api/live/token (mints one translate stream per target),
+ * so this file must stay free of server-only imports.
  */
 
 export type InterpreterLanguage = "zh-TW" | "en" | "ja";
 
 export const INTERPRETER_LANGUAGES: Record<
   InterpreterLanguage,
-  { label: string; promptName: string; note: string }
+  {
+    label: string;
+    /** BCP-47 code the translate model accepts as targetLanguageCode. */
+    code: string;
+    /** Translation-only guidance for streams that translate INTO this language. */
+    instruction: string;
+  }
 > = {
   "zh-TW": {
     label: "中文",
-    promptName: "Traditional Chinese (Taiwan Mandarin)",
-    note: "Chinese output must use Traditional characters and Taiwan wording (台灣用語, e.g. 軟體 not 软件, 影片 not 视频, 資訊 not 信息). Never Simplified characters or Mainland-only wording.",
+    code: "zh-Hant", // zh-TW isn't in the model's language table; zh-Hant is
+    instruction:
+      "Translate into Traditional Chinese as spoken in Taiwan: Traditional characters and Taiwan wording (台灣用語, e.g. 軟體 not 软件, 影片 not 视频, 資訊 not 信息), never Simplified or Mainland-only wording.",
   },
   en: {
     label: "English",
-    promptName: "English",
-    note: "English output should be natural, everyday spoken English.",
+    code: "en",
+    instruction: "Translate into natural, everyday spoken English.",
   },
   ja: {
     label: "日本語",
-    promptName: "Japanese",
-    note: "Japanese output should use natural spoken Japanese in polite form (です／ます) unless the speaker is clearly casual, then match their casual tone. Write kanji, not romaji.",
+    code: "ja",
+    instruction:
+      "Translate into natural spoken Japanese, polite form (です／ます) unless the speaker is clearly casual.",
   },
 };
 
@@ -45,13 +53,12 @@ export function parsePairId(id: unknown): (typeof INTERPRETER_PAIRS)[number] {
   return INTERPRETER_PAIRS.find((p) => pairId(p) === id) ?? INTERPRETER_PAIRS[0];
 }
 
-/** Fills {{LANG_A}}, {{LANG_B}} and {{LANG_NOTES}} in the interpreter's SKILL.md. */
-export function fillInterpreterSkill(skill: string, pairIdValue: unknown): string {
+/**
+ * The translate model only works in one direction (auto-detected input ->
+ * one fixed target), so a two-way pair runs one stream per target language.
+ * Returned in pair order: [into B, into A].
+ */
+export function interpreterTargets(pairIdValue: unknown): InterpreterLanguage[] {
   const [a, b] = parsePairId(pairIdValue);
-  const A = INTERPRETER_LANGUAGES[a];
-  const B = INTERPRETER_LANGUAGES[b];
-  return skill
-    .replaceAll("{{LANG_A}}", A.promptName)
-    .replaceAll("{{LANG_B}}", B.promptName)
-    .replaceAll("{{LANG_NOTES}}", `- ${A.note}\n- ${B.note}`);
+  return [b, a];
 }

@@ -64,6 +64,23 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
  */
 const ECHO_TAIL_SECONDS = 0.6;
 
+/**
+ * Mic also stays muted this long after the last AI audio chunk ARRIVED —
+ * covers network gaps mid-reply, when the player's queue briefly runs dry
+ * though more of the same reply is still coming. Time-based on purpose:
+ * keying it off turnComplete would leave the mic muted forever if a model
+ * (e.g. the translate model's streaming pipeline) never sends one.
+ */
+const AI_CHUNK_GAP_MS = 1000;
+
+/** One translate-model stream, as returned by /api/live/token for interpreters. */
+interface TranslatorToken {
+  token: string;
+  model: string;
+  apiVersion: string;
+  target: string;
+}
+
 interface UseLiveSessionOptions {
   /**
    * Half-duplex mode for speakerphone use: while the AI is speaking (and for
@@ -84,16 +101,16 @@ export function useLiveSession(
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
 
+  /** Usually one session; an interpreter runs one per translation direction,
+   * all fed the same mic audio. */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const sessionRef = useRef<any>(null);
+  const sessionsRef = useRef<any[]>([]);
   const audioContextRef = useRef<AudioContext | null>(null);
   const workletNodeRef = useRef<AudioWorkletNode | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
   const playerRef = useRef<LiveAudioPlayer | null>(null);
-  /** Set on the AI's first audio chunk of a turn, cleared on turnComplete /
-   * interrupted — covers network gaps between chunks, when the player's
-   * queue can briefly run dry mid-reply. */
-  const aiTurnActiveRef = useRef(false);
+  /** performance.now() of the last AI audio chunk received (see AI_CHUNK_GAP_MS). */
+  const lastAiAudioAtRef = useRef(-Infinity);
   const micMutedRef = useRef(false);
   const [micMuted, setMicMuted] = useState(false);
   /** Accumulates this session's transcript so it can be saved on disconnect. */
@@ -171,12 +188,13 @@ export function useLiveSession(
     workletNodeRef.current = workletNode;
 
     workletNode.port.onmessage = (event: MessageEvent<ArrayBuffer>) => {
-      const session = sessionRef.current;
-      if (!session) return;
+      const sessions = sessionsRef.current;
+      if (sessions.length === 0) return;
       let chunk = event.data;
       if (muteMicWhileAiSpeaks) {
         const muted =
-          aiTurnActiveRef.current || (playerRef.current?.isPlaying(ECHO_TAIL_SECONDS) ?? false);
+          performance.now() - lastAiAudioAtRef.current < AI_CHUNK_GAP_MS ||
+          (playerRef.current?.isPlaying(ECHO_TAIL_SECONDS) ?? false);
         if (muted !== micMutedRef.current) {
           micMutedRef.current = muted;
           setMicMuted(muted);
@@ -186,12 +204,14 @@ export function useLiveSession(
         if (muted) chunk = new ArrayBuffer(chunk.byteLength);
       }
       const base64Audio = arrayBufferToBase64(chunk);
-      try {
-        session.sendRealtimeInput({
-          audio: { data: base64Audio, mimeType: `audio/pcm;rate=${INPUT_SAMPLE_RATE}` },
-        });
-      } catch (err) {
-        console.error("[useLiveSession] failed to send audio chunk:", err);
+      for (const session of sessions) {
+        try {
+          session.sendRealtimeInput({
+            audio: { data: base64Audio, mimeType: `audio/pcm;rate=${INPUT_SAMPLE_RATE}` },
+          });
+        } catch (err) {
+          console.error("[useLiveSession] failed to send audio chunk:", err);
+        }
       }
     };
 
@@ -207,12 +227,17 @@ export function useLiveSession(
     stopMic();
     playerRef.current?.close();
     playerRef.current = null;
-    try {
-      sessionRef.current?.close();
-    } catch (err) {
-      console.error("[useLiveSession] error closing session:", err);
+    // Cleared before closing: each close() fires that session's onclose,
+    // which calls back into here, and the empty list makes that a no-op.
+    const sessions = sessionsRef.current;
+    sessionsRef.current = [];
+    for (const session of sessions) {
+      try {
+        session.close();
+      } catch (err) {
+        console.error("[useLiveSession] error closing session:", err);
+      }
     }
-    sessionRef.current = null;
   }, [stopMic]);
 
   const saveTranscript = useCallback(async () => {
@@ -239,7 +264,7 @@ export function useLiveSession(
     setTranscript([]);
     transcriptRef.current = [];
     saveTriggeredRef.current = false;
-    aiTurnActiveRef.current = false;
+    lastAiAudioAtRef.current = -Infinity;
     micMutedRef.current = false;
     setMicMuted(false);
 
@@ -254,91 +279,124 @@ export function useLiveSession(
         throw new Error(tokenJson?.error ?? "無法取得連線憑證");
       }
 
-      const ai = new GoogleGenAI({ apiKey: tokenJson.token });
-      const systemInstruction: string = tokenJson.systemInstruction;
-
       const player = new LiveAudioPlayer(OUTPUT_SAMPLE_RATE);
       playerRef.current = player;
 
-      const session = await ai.live.connect({
-        model: LIVE_MODEL_ID,
-        config: {
-          responseModalities: [Modality.AUDIO],
-          systemInstruction,
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: LIVE_VOICE_NAME },
-            },
-          },
-          // Gemini Live defaults to HIGH voice-activity-detection sensitivity
-          // (per the SDK's own docs — Vertex/Enterprise defaults to LOW, but
-          // Gemini Live defaults to HIGH), which is quick to misread the
-          // coach's own voice leaking back through the mic as the user
-          // interrupting. LOW makes it require a clearer signal before
-          // deciding someone's actually speaking — reduces false triggers
-          // from echo, though headphones are still the real fix (see the UI
-          // hint) since this can't fully compensate for physical echo.
-          realtimeInputConfig: {
-            automaticActivityDetection: {
-              startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_LOW,
-              endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_LOW,
-            },
-          },
+      // Shared by every session. With several (interpreter), they all hear
+      // the same mic, so only the first one's input transcript is kept —
+      // otherwise each utterance would show up once per session.
+      const handleMessage = (message: LiveServerMessage, sessionIndex: number) => {
+        const content = message.serverContent;
+
+        // User interrupted the AI mid-reply — stop whatever's queued so
+        // old and new replies don't overlap.
+        if (content?.interrupted) {
+          player.interrupt();
+          return;
+        }
+
+        if (sessionIndex === 0 && content?.inputTranscription?.text) {
+          appendTranscriptFragment("user", content.inputTranscription.text);
+        }
+        if (content?.outputTranscription?.text) {
+          appendTranscriptFragment("coach", content.outputTranscription.text);
+        }
+
+        const parts = content?.modelTurn?.parts ?? [];
+        for (const part of parts) {
+          if (part.inlineData?.data) {
+            lastAiAudioAtRef.current = performance.now();
+            void player.enqueueChunk(part.inlineData.data);
+          }
+        }
+      };
+
+      let openCount = 0;
+      const callbacksFor = (sessionIndex: number, total: number) => ({
+        onopen: () => {
+          openCount += 1;
+          if (openCount === total) setStatus("connected");
         },
-        callbacks: {
-          onopen: () => {
-            setStatus("connected");
-          },
-          onmessage: (message: LiveServerMessage) => {
-            const content = message.serverContent;
-
-            // User interrupted the AI mid-reply — stop whatever's queued so
-            // old and new replies don't overlap.
-            if (content?.interrupted) {
-              player.interrupt();
-              aiTurnActiveRef.current = false;
-              return;
-            }
-
-            if (content?.inputTranscription?.text) {
-              appendTranscriptFragment("user", content.inputTranscription.text);
-            }
-            if (content?.outputTranscription?.text) {
-              appendTranscriptFragment("coach", content.outputTranscription.text);
-            }
-
-            const parts = content?.modelTurn?.parts ?? [];
-            for (const part of parts) {
-              if (part.inlineData?.data) {
-                aiTurnActiveRef.current = true;
-                void player.enqueueChunk(part.inlineData.data);
-              }
-            }
-
-            // Generation finished; whatever's still queued is covered by
-            // player.isPlaying() in the mic gate.
-            if (content?.turnComplete) {
-              aiTurnActiveRef.current = false;
-            }
-          },
-          onerror: (e: { message?: string }) => {
-            setErrorMessage(e?.message ?? "連線發生錯誤");
-            setStatus("error");
-          },
-          onclose: () => {
-            setStatus("closed");
-            // Close might be Gemini hanging up rather than the user pressing
-            // "end call" — clean up the mic/player and save regardless.
-            closeConnection();
-            void saveTranscript();
-          },
+        onmessage: (message: LiveServerMessage) => handleMessage(message, sessionIndex),
+        onerror: (e: { message?: string }) => {
+          setErrorMessage(e?.message ?? "連線發生錯誤");
+          setStatus("error");
+        },
+        onclose: () => {
+          setStatus("closed");
+          // Close might be Gemini hanging up rather than the user pressing
+          // "end call" — clean up the mic/player and save regardless. With
+          // several sessions, one dropping ends them all: an interpreter
+          // left translating in only one direction would just be confusing.
+          closeConnection();
+          void saveTranscript();
         },
       });
 
-      sessionRef.current = session;
+      const translators: TranslatorToken[] | undefined = tokenJson.translators;
+      if (translators) {
+        // Interpreter on the dedicated translate model. Target language,
+        // instruction and transcription are locked into each token server-
+        // side (lib/voice/translateToken.ts); repeated here only because the
+        // SDK's connect() needs a config. That model takes no voice or VAD
+        // settings.
+        const results = await Promise.allSettled(
+          translators.map((t, i) =>
+            new GoogleGenAI({ apiKey: t.token, httpOptions: { apiVersion: t.apiVersion } }).live.connect({
+              model: t.model,
+              config: {
+                responseModalities: [Modality.AUDIO],
+                inputAudioTranscription: {},
+                outputAudioTranscription: {},
+              },
+              callbacks: callbacksFor(i, translators.length),
+            })
+          )
+        );
+        // Kept even if one failed, so the catch below closes the ones that
+        // did connect instead of leaving them open.
+        sessionsRef.current = results.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+        const failed = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
+        if (failed) throw failed.reason;
+      } else {
+        const ai = new GoogleGenAI({ apiKey: tokenJson.token });
+        const systemInstruction: string = tokenJson.systemInstruction;
+
+        const session = await ai.live.connect({
+          model: LIVE_MODEL_ID,
+          config: {
+            responseModalities: [Modality.AUDIO],
+            systemInstruction,
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: LIVE_VOICE_NAME },
+              },
+            },
+            // Gemini Live defaults to HIGH voice-activity-detection sensitivity
+            // (per the SDK's own docs — Vertex/Enterprise defaults to LOW, but
+            // Gemini Live defaults to HIGH), which is quick to misread the
+            // coach's own voice leaking back through the mic as the user
+            // interrupting. LOW makes it require a clearer signal before
+            // deciding someone's actually speaking — reduces false triggers
+            // from echo, though headphones are still the real fix (see the UI
+            // hint) since this can't fully compensate for physical echo.
+            realtimeInputConfig: {
+              automaticActivityDetection: {
+                startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_LOW,
+                endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_LOW,
+              },
+            },
+          },
+          callbacks: callbacksFor(0, 1),
+        });
+        sessionsRef.current = [session];
+      }
       await startMic();
     } catch (err) {
       console.error("[useLiveSession] connect failed:", err);
+      // Don't leave a half-open setup behind (player, mic, or one of the
+      // interpreter's sessions that did connect).
+      closeConnection();
       setErrorMessage(err instanceof Error ? err.message : "連線失敗");
       setStatus("error");
     }
@@ -359,7 +417,7 @@ export function useLiveSession(
    */
   useEffect(() => {
     return () => {
-      if (sessionRef.current || micStreamRef.current) {
+      if (sessionsRef.current.length > 0 || micStreamRef.current) {
         closeConnection();
         void saveTranscript();
       }
