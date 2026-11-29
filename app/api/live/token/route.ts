@@ -5,6 +5,7 @@ import { getCharacterById } from "@/lib/characters/registry";
 import { loadSkill } from "@/lib/characters/loader";
 import { buildSystemPrompt } from "@/lib/agent/promptBuilder";
 import { getUserMemories } from "@/lib/memory/queries";
+import { fillInterpreterSkill } from "@/lib/voice/interpreterLanguages";
 
 /**
  * POST /api/live/token
@@ -29,7 +30,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "請先登入" }, { status: 401 });
   }
 
-  let body: { characterId?: string };
+  let body: { characterId?: string; languagePair?: string };
   try {
     body = await req.json();
   } catch {
@@ -48,7 +49,13 @@ export async function POST(req: NextRequest) {
     ]);
 
     const skill = loadSkill(character);
-    const systemInstruction = buildSystemPrompt(character, skill, "chat", memories);
+    // An interpreter must not inherit the chat persona rules (it would start
+    // "replying in the user's language" instead of translating), so it gets
+    // its SKILL.md, with the picked language pair filled in.
+    const systemInstruction =
+      character.voice.mode === "interpreter"
+        ? fillInterpreterSkill(skill, body.languagePair)
+        : buildSystemPrompt(character, skill, "chat", memories);
 
     return NextResponse.json({ ...session, systemInstruction });
   } catch (err) {

@@ -42,6 +42,7 @@ export function parseCharacterProfile(raw: unknown, sourcePath: string): Charact
       enabled: typeof voiceRaw.enabled === "boolean" ? voiceRaw.enabled : false,
       provider: typeof voiceRaw.provider === "string" ? voiceRaw.provider : null,
       voiceId: typeof voiceRaw.voiceId === "string" ? voiceRaw.voiceId : null,
+      mode: voiceRaw.mode === "interpreter" ? "interpreter" : "conversation",
     },
     tools: Array.isArray(p.tools) ? (p.tools as string[]) : [],
     memory: {

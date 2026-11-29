@@ -41,7 +41,8 @@ interface UseLiveSessionResult {
   status: LiveSessionStatus;
   errorMessage: string | null;
   transcript: TranscriptEntry[];
-  connect: () => Promise<void>;
+  /** languagePair is only used by interpreter characters (e.g. "zh-TW:ja"). */
+  connect: (options?: { languagePair?: string }) => Promise<void>;
   disconnect: () => Promise<void>;
 }
 
@@ -190,7 +191,7 @@ export function useLiveSession(characterId: string): UseLiveSessionResult {
     }
   }, [characterId]);
 
-  const connect = useCallback(async () => {
+  const connect = useCallback(async (options?: { languagePair?: string }) => {
     setStatus("connecting");
     setErrorMessage(null);
     setTranscript([]);
@@ -201,7 +202,7 @@ export function useLiveSession(characterId: string): UseLiveSessionResult {
       const tokenRes = await fetch("/api/live/token", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ characterId }),
+        body: JSON.stringify({ characterId, languagePair: options?.languagePair }),
       });
       const tokenJson = await tokenRes.json();
       if (!tokenRes.ok) {

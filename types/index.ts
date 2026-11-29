@@ -4,6 +4,10 @@ export interface VoiceConfig {
   enabled: boolean;
   provider: string | null;
   voiceId: string | null;
+  /** "interpreter": the Live session only translates what it hears, so its
+   * system instruction is the SKILL.md alone, without the persona/chat rules
+   * buildSystemPrompt() adds (e.g. "reply in the user's language"). */
+  mode: "conversation" | "interpreter";
 }
 
 export interface MemoryConfig {

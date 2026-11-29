@@ -7,7 +7,7 @@ import { createClient } from "@/lib/supabase/server";
 import { getConversationWithMessages } from "@/lib/conversations/queries";
 import type { ChatMessage } from "@/types";
 
-// Only this character has a voice practice loop (Gemini Live API) instead of
+// Only this character (the live interpreter) uses a Gemini Live voice loop instead of
 // the standard text ChatView — see components/VoiceCoachView.tsx. Loaded via
 // next/dynamic so its client-side @google/genai dependency only ships to
 // people actually on this character's page, not bundled into every other

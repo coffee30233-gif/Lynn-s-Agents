@@ -1,14 +1,14 @@
 {
   "id": "english-coach",
-  "name": "英文口說教練",
-  "displayName": "英文口說教練",
+  "name": "即時翻譯",
+  "displayName": "即時翻譯",
   "category": "Language & Communication",
-  "description": "輕鬆語音聊天，練習開口說英文 — Casual voice chat to practice speaking English out loud",
+  "description": "中文、英文、日文任選兩種，說一種就唸出另一種 — Live voice interpreter: Chinese, English, Japanese",
   "avatar": "/characters/english-coach/avatar.svg",
   "skillPath": "characters/english-coach/SKILL.md",
   "enabled": true,
-  "modes": ["chat", "learn"],
-  "voice": { "enabled": true, "provider": "gemini-live", "voiceId": "Kore" },
+  "modes": ["chat"],
+  "voice": { "enabled": true, "provider": "gemini-live", "voiceId": "Kore", "mode": "interpreter" },
   "tools": [],
-  "memory": { "enabled": true }
+  "memory": { "enabled": false }
 }
