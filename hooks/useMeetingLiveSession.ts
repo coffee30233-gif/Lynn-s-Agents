@@ -1,7 +1,8 @@
 "use client";
 
-import { useCallback, useRef, useState } from "react";
-import { GoogleGenAI, Modality } from "@google/genai";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { GoogleGenAI, Modality, type UsageMetadata } from "@google/genai";
+import { LiveUsageTracker } from "@/lib/usage/liveTracker";
 import { MAX_MEETING_AUDIO_BYTES } from "@/lib/meetings/constants";
 import { createClient } from "@/lib/supabase/client";
 import { joinTranscriptText } from "@/lib/voice/transcriptJoin";
@@ -27,6 +28,9 @@ import { segmentFolderName } from "@/lib/meetings/segmentPath";
  */
 
 const INPUT_SAMPLE_RATE = 16000;
+// Same model lib/meetings/liveToken.ts mints tokens for — used only to price
+// the usage report on the /usage dashboard.
+const LIVE_MODEL_ID = "gemini-3.5-transcribe-live";
 
 export type MeetingLiveStatus = "idle" | "connecting" | "connected" | "finishing" | "error" | "closed";
 
@@ -35,6 +39,7 @@ interface LiveServerMessage {
     inputTranscription?: { text?: string };
     turnComplete?: boolean;
   };
+  usageMetadata?: UsageMetadata;
 }
 
 interface UseMeetingLiveSessionResult {
@@ -88,6 +93,18 @@ export function useMeetingLiveSession(): UseMeetingLiveSessionResult {
   const recorderMimeTypeRef = useRef("");
   const transcriptRef = useRef("");
   const eventAtRef = useRef("");
+  const usageRef = useRef(new LiveUsageTracker());
+
+  // Covers leaving the page (tab close, back, navigation) mid-meeting, where
+  // neither onclose nor finish() runs — report() is a no-op once sent.
+  useEffect(() => {
+    const report = () => usageRef.current.report("meeting-live", LIVE_MODEL_ID);
+    window.addEventListener("pagehide", report);
+    return () => {
+      window.removeEventListener("pagehide", report);
+      report();
+    };
+  }, []);
 
   function arrayBufferToBase64(buffer: ArrayBuffer): string {
     let binary = "";
@@ -116,6 +133,7 @@ export function useMeetingLiveSession(): UseMeetingLiveSessionResult {
     transcriptRef.current = "";
     recordedChunksRef.current = [];
     eventAtRef.current = new Date().toISOString();
+    usageRef.current.reset();
 
     try {
       const tokenRes = await fetch("/api/meetings/live-token", { method: "POST" });
@@ -143,6 +161,7 @@ export function useMeetingLiveSession(): UseMeetingLiveSessionResult {
           },
           onmessage: (message: LiveServerMessage) => {
             console.log("[useMeetingLiveSession] message:", JSON.stringify(message).slice(0, 300));
+            usageRef.current.observe(message.usageMetadata);
 
             // Only the finalized field, not interimInputTranscription — that
             // one streams speculative, still-changing partial guesses while
@@ -172,6 +191,7 @@ export function useMeetingLiveSession(): UseMeetingLiveSessionResult {
           onclose: (e: { code?: number; reason?: string }) => {
             console.log(`[useMeetingLiveSession] closed: code=${e?.code} reason=${e?.reason}`);
             setStatus((prev) => (prev === "finishing" ? prev : "closed"));
+            usageRef.current.report("meeting-live", LIVE_MODEL_ID);
           },
         },
       });
@@ -238,6 +258,7 @@ export function useMeetingLiveSession(): UseMeetingLiveSessionResult {
       // Already closing/closed — fine to ignore.
     }
     sessionRef.current = null;
+    usageRef.current.report("meeting-live", LIVE_MODEL_ID);
 
     // MediaRecorder flushes its last chunk asynchronously after stop().
     await new Promise((resolve) => setTimeout(resolve, 300));

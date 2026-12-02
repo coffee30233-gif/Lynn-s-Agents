@@ -1,0 +1,15 @@
+{
+  "id": "usage-assistant",
+  "name": "用量助理",
+  "displayName": "用量助理",
+  "category": "Finance & Productivity",
+  "description": "統計各功能用掉的 AI token 與花費 — See how many AI tokens you've used and what they cost",
+  "avatar": "/characters/usage-assistant/avatar.svg",
+  "skillPath": "characters/usage-assistant/SKILL.md",
+  "enabled": true,
+  "modes": ["do"],
+  "voice": { "enabled": false, "provider": null, "voiceId": null },
+  "tools": [],
+  "memory": { "enabled": false },
+  "href": "/usage"
+}

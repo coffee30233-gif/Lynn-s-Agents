@@ -2,6 +2,7 @@ import "server-only";
 import { GoogleGenAI, Type, FinishReason, type GenerateContentResponse } from "@google/genai";
 import type { Source } from "@/types";
 import { generateContentWithRetry } from "@/lib/gemini/retry";
+import { recordGeminiUsage } from "@/lib/usage/record";
 import { toTraditionalDeep } from "@/lib/text/toTraditional";
 import { normalizeSources, normalizeSuggestion, normalizeTripPlan } from "./normalize";
 import {
@@ -111,6 +112,8 @@ async function research(
         wrapGeminiError(err);
       }
 
+      await recordGeminiUsage("trip", RESEARCH_MODEL, response);
+
       const candidate = response.candidates?.[0];
       const text = candidate?.content?.parts
         ?.map((p) => p.text)
@@ -160,6 +163,8 @@ async function writeJson(
   } catch (err) {
     wrapGeminiError(err);
   }
+
+  await recordGeminiUsage("trip", model, response);
 
   const finishReason = response.candidates?.[0]?.finishReason;
   console.log(`[trips] write (${model}) done, finishReason=${finishReason}`);

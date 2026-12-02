@@ -11,6 +11,7 @@ import {
 import type { ActionItem } from "@/lib/meetings/queries";
 import { toTraditionalChinese } from "@/lib/text/toTraditional";
 import { generateContentWithRetry } from "@/lib/gemini/retry";
+import { recordGeminiUsage } from "@/lib/usage/record";
 
 /**
  * Meeting transcription/summarization is low-frequency and high-stakes per
@@ -185,6 +186,8 @@ export async function transcribeAudioSegment(
     deadline
   );
 
+  await recordGeminiUsage("meeting", MEETING_MODEL_ID, response);
+
   const parsed = JSON.parse(extractJsonOrThrow(response)) as { lines?: unknown };
   if (!Array.isArray(parsed.lines)) throw new Error("Gemini's response was missing the lines field");
 
@@ -295,6 +298,8 @@ export async function summarizeTranscript(
       }),
     deadline
   );
+
+  await recordGeminiUsage("meeting", MEETING_MODEL_ID, response);
 
   const parsed = JSON.parse(extractJsonOrThrow(response)) as Partial<MeetingSummary>;
   if (

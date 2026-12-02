@@ -37,7 +37,8 @@ export async function getCharacterReply(
   messages: ConversationTurn[],
   conversationId: string | undefined,
   mode: AgentMode,
-  timeoutMs?: number
+  timeoutMs?: number,
+  feature: "chat" | "council" = "chat"
 ): Promise<ReplyResult> {
   if (!process.env.GEMINI_API_KEY) {
     await new Promise((resolve) => setTimeout(resolve, 500 + Math.random() * 500));
@@ -46,7 +47,7 @@ export async function getCharacterReply(
   }
 
   try {
-    const response = await callGeminiChat({ systemPrompt, messages, mode, timeoutMs });
+    const response = await callGeminiChat({ systemPrompt, messages, mode, timeoutMs, feature });
     return { ok: true, message: toTraditionalChinese(response.message), sources: response.sources ?? [] };
   } catch (err) {
     if (err instanceof GeminiChatError) return { ok: false, error: err.message, status: err.status };

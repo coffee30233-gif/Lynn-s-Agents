@@ -1,6 +1,7 @@
 import "server-only";
 import { GoogleGenAI } from "@google/genai";
 import type { AgentMode, Source } from "@/types";
+import { recordGeminiUsage } from "@/lib/usage/record";
 
 /**
  * Calls Gemini directly instead of going through the self-hosted n8n webhook
@@ -39,6 +40,8 @@ interface CallGeminiChatParams {
   messages: ConversationTurn[];
   mode: AgentMode;
   timeoutMs?: number;
+  /** Which feature to bill this call to on the /usage dashboard. */
+  feature?: "chat" | "council";
 }
 
 interface CallGeminiChatResult {
@@ -78,6 +81,8 @@ export async function callGeminiChat(params: CallGeminiChatParams): Promise<Call
     console.error("[gemini-chat] request failed:", err);
     throw new GeminiChatError("Failed to reach Gemini", 502);
   }
+
+  await recordGeminiUsage(params.feature ?? "chat", CHAT_MODEL_ID, response);
 
   const candidate = response.candidates?.[0];
   const message =

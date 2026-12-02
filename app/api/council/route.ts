@@ -75,7 +75,8 @@ export async function POST(req: NextRequest) {
         [{ role: "user", content: message }],
         conversationId,
         MODE,
-        30000
+        30000,
+        "council"
       );
       return { character, result };
     })
@@ -110,7 +111,8 @@ export async function POST(req: NextRequest) {
     [{ role: "user", content: "Please give your synthesis now." }],
     conversationId,
     MODE,
-    25000
+    25000,
+    "council"
   );
 
   if (!synthesisResult.ok) {

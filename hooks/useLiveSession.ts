@@ -1,8 +1,9 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { GoogleGenAI, Modality, StartSensitivity, EndSensitivity } from "@google/genai";
+import { GoogleGenAI, Modality, StartSensitivity, EndSensitivity, type UsageMetadata } from "@google/genai";
 import { LiveAudioPlayer } from "@/lib/audio/liveAudioPlayer";
+import { LiveUsageTracker } from "@/lib/usage/liveTracker";
 import { joinTranscriptText } from "@/lib/voice/transcriptJoin";
 import { InterpreterRouter } from "@/lib/voice/interpreterRouter";
 import { HalfDuplexGate, isAudible, rms } from "@/lib/voice/halfDuplexGate";
@@ -40,6 +41,7 @@ interface LiveServerMessage {
     inputTranscription?: { text?: string; languageCode?: string };
     outputTranscription?: { text?: string };
   };
+  usageMetadata?: UsageMetadata;
 }
 
 interface UseLiveSessionResult {
@@ -126,6 +128,9 @@ export function useLiveSession(
   /** Accumulates this session's transcript so it can be saved on disconnect. */
   const transcriptRef = useRef<TranscriptEntry[]>([]);
   const saveTriggeredRef = useRef(false);
+  /** Token usage for the /usage dashboard, one tracker per Live session
+   * (indexed like sessionsRef) — each reports itself once when it ends. */
+  const usageRef = useRef<{ model: string; tracker: LiveUsageTracker }[]>([]);
 
   /**
    * Live API transcript messages arrive as fragments (not full sentences).
@@ -279,6 +284,9 @@ export function useLiveSession(
         console.error("[useLiveSession] error closing session:", err);
       }
     }
+    // Idempotent per stream, so the repeated calls from every session's
+    // onclose are harmless.
+    for (const { model, tracker } of usageRef.current) tracker.report("voice", model);
   }, [stopMic]);
 
   const saveTranscript = useCallback(async () => {
@@ -309,6 +317,7 @@ export function useLiveSession(
     pendingAudioRef.current = [];
     micMutedRef.current = false;
     setMicMuted(false);
+    usageRef.current = [];
 
     try {
       const tokenRes = await fetch("/api/live/token", {
@@ -321,6 +330,14 @@ export function useLiveSession(
         throw new Error(tokenJson?.error ?? "無法取得連線憑證");
       }
 
+      // One tracker per Live session: an interpreter runs one translate
+      // stream per direction, a normal coach exactly one.
+      const usageTranslators: TranslatorToken[] | undefined = tokenJson.translators;
+      usageRef.current = (usageTranslators ?? [{ model: LIVE_MODEL_ID }]).map((t) => ({
+        model: t.model,
+        tracker: new LiveUsageTracker(),
+      }));
+
       const player = new LiveAudioPlayer(OUTPUT_SAMPLE_RATE);
       playerRef.current = player;
 
@@ -328,6 +345,9 @@ export function useLiveSession(
       // the same mic, so only the first one's input transcript is kept —
       // otherwise each utterance would show up once per session.
       const handleMessage = (message: LiveServerMessage, sessionIndex: number) => {
+        // Each stream has its own running totals (and, for an interpreter,
+        // its own billable model), so usage is tracked per session index.
+        usageRef.current[sessionIndex]?.tracker.observe(message.usageMetadata);
         const content = message.serverContent;
 
         // User interrupted the AI mid-reply — stop whatever's queued so
@@ -540,6 +560,7 @@ export function useLiveSession(
    */
   useEffect(() => {
     function handlePageHide() {
+      for (const { model, tracker } of usageRef.current) tracker.report("voice", model);
       if (saveTriggeredRef.current) return;
       const turns = transcriptRef.current;
       if (turns.length === 0) return;

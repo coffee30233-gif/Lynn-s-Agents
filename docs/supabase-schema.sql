@@ -280,3 +280,41 @@ create policy "trips_update_own" on trips
   for update using (auth.uid() = user_id);
 create policy "trips_delete_own" on trips
   for delete using (auth.uid() = user_id);
+
+-- Migration: AI usage tracking ("用量助理" at /usage). Same rules as the
+-- trips block — safe to re-run the table and indexes, NOT the policies, so
+-- when applying this to an existing database paste just this block.
+--
+-- One row per Gemini call (or per finished Live API voice session, which the
+-- browser reports). user_id defaults to auth.uid(), so the server never has
+-- to look the user up and a row can only ever be attributed to the caller.
+-- Token columns are already split the way pricing needs them (text vs audio
+-- input, text vs audio output — output includes thinking tokens); cost_usd
+-- is computed at insert time from lib/usage/pricing.ts so old rows keep the
+-- price that applied back then. cost_usd is null for a model that has no
+-- price entry yet.
+create table if not exists ai_usage (
+  id             uuid primary key default gen_random_uuid(),
+  user_id        uuid references auth.users not null default auth.uid(),
+  feature        text not null,
+  model          text not null,
+  text_in        int not null default 0,
+  audio_in       int not null default 0,
+  media_in       int not null default 0,
+  cached_in      int not null default 0,
+  text_out       int not null default 0,
+  audio_out      int not null default 0,
+  search_queries int not null default 0,
+  cost_usd       numeric(12, 6),
+  created_at     timestamptz not null default now()
+);
+
+create index if not exists ai_usage_user_id_created_at_idx
+  on ai_usage (user_id, created_at desc);
+
+alter table ai_usage enable row level security;
+
+create policy "ai_usage_select_own" on ai_usage
+  for select using (auth.uid() = user_id);
+create policy "ai_usage_insert_own" on ai_usage
+  for insert with check (auth.uid() = user_id);
